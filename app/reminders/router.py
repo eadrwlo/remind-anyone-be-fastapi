@@ -1,4 +1,4 @@
-from typing import Annotated, List
+from typing import Annotated, List, Optional
 import httpx
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -12,6 +12,50 @@ from app.friends import models as friend_models
 from app.reminders import models
 
 router = APIRouter(prefix="/reminders", tags=["reminders"])
+
+
+def _to_user_summary(user: Optional[auth_models.User]) -> Optional[models.ReminderUserSummary]:
+    if user is None or user.id is None:
+        return None
+    return models.ReminderUserSummary(
+        id=user.id,
+        username=user.username,
+        full_name=user.full_name,
+        picture=user.picture,
+    )
+
+
+def _build_reminder_read(
+    reminder: models.Reminder,
+    users_by_id: dict[int, auth_models.User],
+) -> models.ReminderRead:
+    return models.ReminderRead(
+        id=reminder.id,
+        title=reminder.title,
+        description=reminder.description,
+        due_date=reminder.due_date,
+        severity=reminder.severity,
+        status=reminder.status,
+        creator_id=reminder.creator_id,
+        recipient_id=reminder.recipient_id,
+        created_at=reminder.created_at,
+        creator=_to_user_summary(users_by_id.get(reminder.creator_id)),
+        recipient=_to_user_summary(users_by_id.get(reminder.recipient_id)),
+    )
+
+
+async def _enrich_reminders(
+    reminders: List[models.Reminder],
+    session: AsyncSession,
+) -> List[models.ReminderRead]:
+    if not reminders:
+        return []
+    user_ids = {r.creator_id for r in reminders} | {r.recipient_id for r in reminders}
+    user_result = await session.execute(
+        select(auth_models.User).where(auth_models.User.id.in_(user_ids))
+    )
+    users_by_id = {u.id: u for u in user_result.scalars().all() if u.id is not None}
+    return [_build_reminder_read(r, users_by_id) for r in reminders]
 
 @router.post("/", response_model=models.ReminderRead)
 async def create_reminder(
@@ -59,7 +103,13 @@ async def create_reminder(
         except Exception as e:
             logging.error(f"Failed to send push notification: {e}")
 
-    return reminder
+    users_by_id: dict[int, auth_models.User] = {}
+    if current_user.id is not None:
+        users_by_id[current_user.id] = current_user
+    if recipient and recipient.id is not None:
+        users_by_id[recipient.id] = recipient
+
+    return _build_reminder_read(reminder, users_by_id)
 
 @router.get("/", response_model=List[models.ReminderRead])
 async def list_reminders(
@@ -74,7 +124,8 @@ async def list_reminders(
         )
     )
     result = await session.execute(query)
-    return result.scalars().all()
+    reminders = list(result.scalars().all())
+    return await _enrich_reminders(reminders, session)
 
 @router.put("/{reminder_id}", response_model=models.ReminderRead)
 async def update_reminder(
@@ -124,7 +175,7 @@ async def update_reminder(
     session.add(reminder)
     await session.commit()
     await session.refresh(reminder)
-    return reminder
+    return (await _enrich_reminders([reminder], session))[0]
 
 @router.delete("/{reminder_id}")
 async def delete_reminder(
@@ -139,8 +190,16 @@ async def delete_reminder(
     if not reminder:
          raise HTTPException(status_code=404, detail="Reminder not found")
          
-    if reminder.creator_id != current_user.id:
-         raise HTTPException(status_code=403, detail="Only creator can delete reminder")
+    is_creator = reminder.creator_id == current_user.id
+    is_recipient_of_completed = (
+        reminder.recipient_id == current_user.id
+        and reminder.status == models.ReminderStatus.Completed
+    )
+    if not (is_creator or is_recipient_of_completed):
+        raise HTTPException(
+            status_code=403,
+            detail="Only creator or recipient of a completed reminder can delete it",
+        )
          
     await session.delete(reminder)
     await session.commit()

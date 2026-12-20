@@ -134,3 +134,39 @@ async def update_device_token(
     await session.commit()
     await session.refresh(current_user)
     return current_user
+
+
+async def _set_profile_picture(
+    current_user: models.User,
+    session: AsyncSession,
+    picture: str | None,
+) -> models.User:
+    """Persist an updated or cleared profile picture for the given user."""
+    current_user.picture = picture
+    session.add(current_user)
+    await session.commit()
+    await session.refresh(current_user)
+    return current_user
+
+
+@router.put("/me/picture", response_model=models.UserRead)
+async def update_profile_picture(
+    picture_request: schemas.ProfilePictureUpdate,
+    current_user: Annotated[models.User, Depends(auth_deps.get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Update or clear the current user's profile picture Data URI.
+    """
+    return await _set_profile_picture(current_user, session, picture_request.picture)
+
+
+@router.delete("/me/picture", response_model=models.UserRead)
+async def delete_profile_picture(
+    current_user: Annotated[models.User, Depends(auth_deps.get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Clear the current user's profile picture.
+    """
+    return await _set_profile_picture(current_user, session, None)

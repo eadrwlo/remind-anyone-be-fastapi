@@ -1,4 +1,19 @@
+import base64
+import pytest
 from httpx import AsyncClient
+
+from app.auth.schemas import MAX_PROFILE_PICTURE_BYTES
+
+
+def _make_data_uri(mime_subtype: str, raw_bytes: bytes) -> str:
+    encoded = base64.b64encode(raw_bytes).decode("ascii")
+    return f"data:image/{mime_subtype};base64,{encoded}"
+
+
+VALID_JPEG_URI = _make_data_uri("jpeg", b"\xff\xd8\xff\xe0" + b"jpeg-data")
+VALID_PNG_URI = _make_data_uri("png", b"\x89PNG\r\n\x1a\n" + b"png-data")
+VALID_WEBP_URI = _make_data_uri("webp", b"RIFF\x00\x00\x00\x00WEBP" + b"webp-data")
+
 
 async def test_login_success(client: AsyncClient):
     response = await client.post("/auth/login", json={"id_token": "test-token"})
@@ -6,6 +21,128 @@ async def test_login_success(client: AsyncClient):
     assert "access_token" in response.json()
     assert response.json()["token_type"] == "bearer"
 
+
 async def test_login_fail(client: AsyncClient):
     response = await client.post("/auth/login", json={"id_token": "invalid"})
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "picture_uri",
+    [VALID_JPEG_URI, VALID_PNG_URI, VALID_WEBP_URI],
+)
+async def test_update_profile_picture_valid_formats(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    picture_uri: str,
+):
+    response = await client.put(
+        "/auth/me/picture",
+        json={"picture": picture_uri},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["picture"] == picture_uri
+
+    me_response = await client.get("/auth/me", headers=auth_headers)
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] == picture_uri
+
+
+async def test_update_profile_picture_clear_with_null(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+):
+    set_response = await client.put(
+        "/auth/me/picture",
+        json={"picture": VALID_JPEG_URI},
+        headers=auth_headers,
+    )
+    assert set_response.status_code == 200
+    assert set_response.json()["picture"] == VALID_JPEG_URI
+
+    clear_response = await client.put(
+        "/auth/me/picture",
+        json={"picture": None},
+        headers=auth_headers,
+    )
+    assert clear_response.status_code == 200
+    assert clear_response.json()["picture"] is None
+
+    me_response = await client.get("/auth/me", headers=auth_headers)
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] is None
+
+
+async def test_delete_profile_picture_idempotent(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+):
+    set_response = await client.put(
+        "/auth/me/picture",
+        json={"picture": VALID_PNG_URI},
+        headers=auth_headers,
+    )
+    assert set_response.status_code == 200
+
+    first_delete = await client.delete("/auth/me/picture", headers=auth_headers)
+    assert first_delete.status_code == 200
+    assert first_delete.json()["picture"] is None
+
+    second_delete = await client.delete("/auth/me/picture", headers=auth_headers)
+    assert second_delete.status_code == 200
+    assert second_delete.json()["picture"] is None
+
+    me_response = await client.get("/auth/me", headers=auth_headers)
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] is None
+
+
+async def test_update_profile_picture_exceeds_max_size(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+):
+    oversized_uri = _make_data_uri("jpeg", b"\xff\xd8\xff" + b"a" * 160_000)
+    assert len(oversized_uri.encode("utf-8")) > MAX_PROFILE_PICTURE_BYTES
+
+    response = await client.put(
+        "/auth/me/picture",
+        json={"picture": oversized_uri},
+        headers=auth_headers,
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "invalid_uri",
+    [
+        _make_data_uri("svg+xml", b"<svg></svg>"),
+        "javascript:alert(1)",
+        "https://example.com/a.jpg",
+        "",
+        "data:image/jpeg;base64,abc",
+        _make_data_uri("jpeg", b"<script>alert(1)</script>"),
+    ],
+)
+async def test_update_profile_picture_rejects_invalid_uris(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    invalid_uri: str,
+):
+    response = await client.put(
+        "/auth/me/picture",
+        json={"picture": invalid_uri},
+        headers=auth_headers,
+    )
+    assert response.status_code == 422
+
+
+async def test_profile_picture_endpoints_require_auth(client: AsyncClient):
+    put_response = await client.put(
+        "/auth/me/picture",
+        json={"picture": VALID_JPEG_URI},
+    )
+    assert put_response.status_code == 401
+
+    delete_response = await client.delete("/auth/me/picture")
+    assert delete_response.status_code == 401

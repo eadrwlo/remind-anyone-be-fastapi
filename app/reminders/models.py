@@ -43,8 +43,16 @@ class ReminderUpdate(SQLModel):
     severity: Optional[Severity] = None
     status: Optional[ReminderStatus] = None
 
+class ReminderUserSummary(SQLModel):
+    id: int
+    username: str
+    full_name: Optional[str] = None
+    picture: Optional[str] = None
+
 class ReminderRead(ReminderBase):
     id: int
     creator_id: int
     recipient_id: int
     created_at: datetime
+    creator: Optional[ReminderUserSummary] = None
+    recipient: Optional[ReminderUserSummary] = None
