@@ -1,4 +1,5 @@
-from typing import Annotated, List, Optional
+from datetime import datetime, timezone
+from typing import Annotated, Any, List, Optional
 import httpx
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -12,6 +13,70 @@ from app.friends import models as friend_models
 from app.reminders import models
 
 router = APIRouter(prefix="/reminders", tags=["reminders"])
+
+EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
+
+
+def _format_due_date_utc(due_date: datetime) -> str:
+    if due_date.tzinfo is None:
+        utc_dt = due_date.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = due_date.astimezone(timezone.utc)
+    return utc_dt.isoformat().replace("+00:00", "Z")
+
+
+def _build_reminder_push_data(
+    event_type: str,
+    reminder: models.Reminder,
+    creator_username: Optional[str] = None,
+) -> dict[str, Any]:
+    severity = (
+        reminder.severity.value
+        if isinstance(reminder.severity, models.Severity)
+        else str(reminder.severity)
+    )
+    reminder_status = (
+        reminder.status.value
+        if isinstance(reminder.status, models.ReminderStatus)
+        else str(reminder.status)
+    )
+    data: dict[str, Any] = {
+        "type": event_type,
+        "reminderId": reminder.id,
+        "title": reminder.title,
+        "due_date": _format_due_date_utc(reminder.due_date),
+        "severity": severity,
+        "status": reminder_status,
+        "creator_id": reminder.creator_id,
+        "recipient_id": reminder.recipient_id,
+    }
+    if reminder.description is not None:
+        data["description"] = reminder.description
+    if creator_username is not None:
+        data["creatorUsername"] = creator_username
+    return data
+
+
+async def _send_expo_data_push(
+    recipient: Optional[auth_models.User],
+    data: dict[str, Any],
+) -> None:
+    if not recipient or not recipient.expo_push_token:
+        return
+    message = {
+        "to": recipient.expo_push_token,
+        "priority": "high",
+        "data": data,
+    }
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(EXPO_PUSH_URL, json=message)
+            response.raise_for_status()
+            logging.info(
+                f"Push notification sent to {recipient.username}: {response.json()}"
+            )
+    except Exception as e:
+        logging.error(f"Failed to send push notification: {e}")
 
 
 def _to_user_summary(user: Optional[auth_models.User]) -> Optional[models.ReminderUserSummary]:
@@ -82,26 +147,20 @@ async def create_reminder(
     await session.commit()
     await session.refresh(reminder)
 
-    # Send Push Notification if recipient has a token
-    # Retrieve recipient to get token
-    recipient_result = await session.execute(select(auth_models.User).where(auth_models.User.id == reminder_data.recipient_id))
+    # Send high-priority headless data-only Push Notification if recipient has a token
+    recipient_result = await session.execute(
+        select(auth_models.User).where(auth_models.User.id == reminder_data.recipient_id)
+    )
     recipient = recipient_result.scalars().first()
 
-    if recipient and recipient.expo_push_token:
-        try:
-            async with httpx.AsyncClient() as client:
-                message = {
-                    "to": recipient.expo_push_token,
-                    "sound": "default",
-                    "title": f"New Reminder from {current_user.username}",
-                    "body": reminder.title,
-                    "data": {"reminderId": reminder.id},
-                }
-                response = await client.post("https://exp.host/--/api/v2/push/send", json=message)
-                response.raise_for_status()
-                logging.info(f"Push notification sent to {recipient.username}: {response.json()}")
-        except Exception as e:
-            logging.error(f"Failed to send push notification: {e}")
+    await _send_expo_data_push(
+        recipient,
+        _build_reminder_push_data(
+            "reminder_created",
+            reminder,
+            creator_username=current_user.username,
+        ),
+    )
 
     users_by_id: dict[int, auth_models.User] = {}
     if current_user.id is not None:
@@ -175,6 +234,16 @@ async def update_reminder(
     session.add(reminder)
     await session.commit()
     await session.refresh(reminder)
+
+    recipient_result = await session.execute(
+        select(auth_models.User).where(auth_models.User.id == reminder.recipient_id)
+    )
+    recipient = recipient_result.scalars().first()
+    await _send_expo_data_push(
+        recipient,
+        _build_reminder_push_data("reminder_updated", reminder),
+    )
+
     return (await _enrich_reminders([reminder], session))[0]
 
 @router.delete("/{reminder_id}")
@@ -201,6 +270,22 @@ async def delete_reminder(
             detail="Only creator or recipient of a completed reminder can delete it",
         )
          
+    deleted_reminder_id = reminder.id
+    recipient_id = reminder.recipient_id
+
     await session.delete(reminder)
     await session.commit()
+
+    recipient_result = await session.execute(
+        select(auth_models.User).where(auth_models.User.id == recipient_id)
+    )
+    recipient = recipient_result.scalars().first()
+    await _send_expo_data_push(
+        recipient,
+        {
+            "type": "reminder_deleted",
+            "reminderId": deleted_reminder_id,
+        },
+    )
+
     return {"ok": True}
