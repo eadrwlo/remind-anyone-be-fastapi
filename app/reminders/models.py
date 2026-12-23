@@ -1,5 +1,5 @@
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from sqlmodel import Field, SQLModel
 from sqlalchemy import Column, DateTime
@@ -25,7 +25,7 @@ class Reminder(ReminderBase, table=True):
     creator_id: int = Field(foreign_key="user.id")
     recipient_id: int = Field(foreign_key="user.id")
     created_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         sa_column=Column(DateTime(timezone=True))
     )
 
