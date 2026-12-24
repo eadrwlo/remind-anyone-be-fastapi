@@ -1,8 +1,12 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import pytest
 from httpx import AsyncClient
+from jose import jwt
 
 from app.auth.schemas import MAX_PROFILE_PICTURE_BYTES
+from app.core import security
+from app.core.config import settings
 
 
 def _make_data_uri(mime_subtype: str, raw_bytes: bytes) -> str:
@@ -258,3 +262,58 @@ async def test_google_login_without_picture_claim_leaves_null(
     )
     assert me_response.status_code == 200
     assert me_response.json()["picture"] is None
+
+
+async def test_login_issues_30_day_token(client: AsyncClient):
+    assert settings.ACCESS_TOKEN_EXPIRE_MINUTES == 43200
+    before = datetime.now(timezone.utc).timestamp()
+    response = await client.post("/auth/login", json={"id_token": "test-token"})
+    after = datetime.now(timezone.utc).timestamp()
+
+    assert response.status_code == 200
+    token = response.json()["access_token"]
+    payload = jwt.decode(
+        token,
+        settings.SECRET_KEY,
+        algorithms=[settings.ALGORITHM],
+    )
+    expected_lifetime_seconds = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    assert before + expected_lifetime_seconds - 60 <= payload["exp"] <= after + expected_lifetime_seconds + 60
+
+
+async def test_refresh_token_returns_valid_token(
+    client: AsyncClient,
+    test_user,
+    auth_headers: dict[str, str],
+):
+    refresh_response = await client.post("/auth/refresh", headers=auth_headers)
+    assert refresh_response.status_code == 200
+    data = refresh_response.json()
+    assert data["token_type"] == "bearer"
+    fresh_token = data["access_token"]
+    assert isinstance(fresh_token, str) and len(fresh_token) > 0
+
+    me_response = await client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {fresh_token}"},
+    )
+    assert me_response.status_code == 200
+    assert me_response.json()["id"] == test_user.id
+
+
+async def test_refresh_token_requires_valid_auth(
+    client: AsyncClient,
+    test_user,
+):
+    unauth_response = await client.post("/auth/refresh")
+    assert unauth_response.status_code == 401
+
+    expired_token = security.create_access_token(
+        subject=test_user.id,
+        expires_delta=timedelta(minutes=-5),
+    )
+    expired_response = await client.post(
+        "/auth/refresh",
+        headers={"Authorization": f"Bearer {expired_token}"},
+    )
+    assert expired_response.status_code == 401

@@ -128,6 +128,23 @@ async def login_google(
         "token_type": "bearer"
     }
 
+@router.post("/refresh", response_model=schemas.Token)
+async def refresh_access_token(
+    current_user: Annotated[models.User, Depends(auth_deps.get_current_user)],
+):
+    """
+    Issue a fresh access token for an authenticated user (sliding session).
+    """
+    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = security.create_access_token(
+        subject=current_user.id, expires_delta=access_token_expires
+    )
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+    }
+
+
 @router.get("/me", response_model=models.UserRead)
 async def read_users_me(
     current_user: Annotated[models.User, Depends(auth_deps.get_current_user)]
