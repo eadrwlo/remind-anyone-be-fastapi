@@ -61,6 +61,7 @@ async def login_google(
     email = ""
     username = ""
     full_name = ""
+    google_picture: str | None = None
     
     if login_data.id_token == "test-token":
          # Mock for testing/development if needed
@@ -77,6 +78,13 @@ async def login_google(
              )
              email = id_info['email']
              full_name = id_info.get('name')
+             raw_picture = id_info.get("picture")
+             google_picture = (
+                 raw_picture.strip()
+                 if isinstance(raw_picture, str)
+                 and raw_picture.strip().startswith(("https://", "http://"))
+                 else None
+             )
              # Username strategy: use email prefix or prompt user?
              # Requirement says: "User Provisioning: If a user logs in for the first time... account created"
              # We'll default username to email or part of it for now.
@@ -93,13 +101,22 @@ async def login_google(
         user = models.User(
             email=email,
             username=username,
-            full_name=full_name
+            full_name=full_name,
+            picture=google_picture,
         )
         session.add(user)
         # Handle unique constraint violation for username if needed (e.g. if email prefix taken)
         # minimal implementation for now
         await session.commit()
         await session.refresh(user)
+    elif google_picture and (
+        not user.picture or user.picture.startswith(("https://", "http://"))
+    ):
+        if user.picture != google_picture:
+            user.picture = google_picture
+            session.add(user)
+            await session.commit()
+            await session.refresh(user)
     
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = security.create_access_token(

@@ -146,3 +146,115 @@ async def test_profile_picture_endpoints_require_auth(client: AsyncClient):
 
     delete_response = await client.delete("/auth/me/picture")
     assert delete_response.status_code == 401
+
+
+def _mock_google_verify(monkeypatch: pytest.MonkeyPatch, claims: dict) -> None:
+    monkeypatch.setattr(
+        "app.auth.router.id_token.verify_oauth2_token",
+        lambda *_args, **_kwargs: claims,
+    )
+
+
+async def test_google_login_sets_picture_for_new_user(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    picture_url = "https://lh3.googleusercontent.com/a/new-user-photo"
+    _mock_google_verify(
+        monkeypatch,
+        {
+            "email": "newgoogle@example.com",
+            "name": "New Google User",
+            "picture": f"  {picture_url}  ",
+        },
+    )
+
+    login_response = await client.post("/auth/login", json={"id_token": "google-token"})
+    assert login_response.status_code == 200
+    token = login_response.json()["access_token"]
+
+    me_response = await client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] == picture_url
+
+
+async def test_google_login_backfills_picture_for_existing_user_without_photo(
+    client: AsyncClient,
+    test_user,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    assert test_user.picture is None
+    picture_url = "https://lh3.googleusercontent.com/a/backfilled-photo"
+    _mock_google_verify(
+        monkeypatch,
+        {
+            "email": test_user.email,
+            "name": test_user.full_name,
+            "picture": picture_url,
+        },
+    )
+
+    login_response = await client.post("/auth/login", json={"id_token": "google-token"})
+    assert login_response.status_code == 200
+
+    me_response = await client.get("/auth/me", headers=auth_headers)
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] == picture_url
+
+
+async def test_google_login_preserves_custom_uploaded_picture(
+    client: AsyncClient,
+    test_user,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    upload_response = await client.put(
+        "/auth/me/picture",
+        json={"picture": VALID_JPEG_URI},
+        headers=auth_headers,
+    )
+    assert upload_response.status_code == 200
+
+    _mock_google_verify(
+        monkeypatch,
+        {
+            "email": test_user.email,
+            "name": test_user.full_name,
+            "picture": "https://lh3.googleusercontent.com/a/should-not-overwrite",
+        },
+    )
+
+    login_response = await client.post("/auth/login", json={"id_token": "google-token"})
+    assert login_response.status_code == 200
+
+    me_response = await client.get("/auth/me", headers=auth_headers)
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] == VALID_JPEG_URI
+
+
+async def test_google_login_without_picture_claim_leaves_null(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _mock_google_verify(
+        monkeypatch,
+        {
+            "email": "nopic@example.com",
+            "name": "No Pic User",
+        },
+    )
+
+    login_response = await client.post("/auth/login", json={"id_token": "google-token"})
+    assert login_response.status_code == 200
+    token = login_response.json()["access_token"]
+
+    me_response = await client.get(
+        "/auth/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert me_response.status_code == 200
+    assert me_response.json()["picture"] is None
