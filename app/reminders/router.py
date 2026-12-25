@@ -4,7 +4,7 @@ from typing import Annotated, Any, List, Literal, Optional
 import httpx
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlmodel import select, or_
+from sqlmodel import select, or_, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_session
@@ -133,11 +133,19 @@ async def create_reminder(
     current_user: Annotated[auth_models.User, Depends(auth_deps.get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    # Check if recipient is friend
-    # Assuming friendship is symmetric/bidirectional rows exist
+    # Check if recipient is an accepted friend in either direction
     friend_query = select(friend_models.Friendship).where(
-        friend_models.Friendship.user_id == current_user.id,
-        friend_models.Friendship.friend_id == reminder_data.recipient_id
+        friend_models.Friendship.status == friend_models.FriendshipStatus.Accepted,
+        or_(
+            and_(
+                friend_models.Friendship.user_id == current_user.id,
+                friend_models.Friendship.friend_id == reminder_data.recipient_id,
+            ),
+            and_(
+                friend_models.Friendship.user_id == reminder_data.recipient_id,
+                friend_models.Friendship.friend_id == current_user.id,
+            ),
+        ),
     )
     result = await session.execute(friend_query)
     if not result.scalars().first():

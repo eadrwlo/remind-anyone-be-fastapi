@@ -21,6 +21,16 @@ async def init_db():
             await conn.execute(
                 text("ALTER TABLE reminder ADD COLUMN IF NOT EXISTS completion_photo TEXT")
             )
+            await conn.execute(
+                text(
+                    "ALTER TABLE friendship ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'Accepted'"
+                )
+            )
+            await conn.execute(
+                text(
+                    'ALTER TABLE friendship ADD COLUMN IF NOT EXISTS removed_by INTEGER REFERENCES "user"(id)'
+                )
+            )
 
 async def get_session() -> AsyncSession:
     async_session = sessionmaker(
