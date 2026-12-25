@@ -270,7 +270,10 @@ async def test_cancel_outgoing_invitation_deletes_row(
     assert cancel_resp.json() == {"ok": True}
 
     inv_resp = await client.get("/friends/invitations", headers=auth_headers)
-    assert inv_resp.json() == {"incoming": [], "outgoing": []}
+    inv_data = inv_resp.json()
+    assert inv_data["incoming"] == []
+    assert inv_data["outgoing"] == []
+    assert inv_data["limits"]["pending_outgoing_used"] == 0
 
 
 async def test_mutual_invite_auto_accepts(

@@ -5,6 +5,7 @@ from sqlalchemy import Enum as SAEnum
 from datetime import datetime, timezone
 
 from app.auth import models as auth_models
+from app.core.quotas import FriendshipLimitsRead
 
 
 class FriendshipStatus(str, Enum):
@@ -42,3 +43,4 @@ class FriendInvitationRead(SQLModel):
 class FriendInvitationsResponse(SQLModel):
     incoming: List[FriendInvitationRead]
     outgoing: List[FriendInvitationRead]
+    limits: Optional[FriendshipLimitsRead] = None

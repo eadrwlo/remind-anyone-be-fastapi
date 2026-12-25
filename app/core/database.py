@@ -31,6 +31,18 @@ async def init_db():
                     'ALTER TABLE friendship ADD COLUMN IF NOT EXISTS removed_by INTEGER REFERENCES "user"(id)'
                 )
             )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_friendship_user_status_created "
+                "ON friendship (user_id, status, created_at DESC)"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_friendship_friend_status_created "
+                "ON friendship (friend_id, status, created_at DESC)"
+            )
+        )
 
 async def get_session() -> AsyncSession:
     async_session = sessionmaker(
