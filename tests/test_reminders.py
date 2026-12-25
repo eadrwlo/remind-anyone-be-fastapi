@@ -1,5 +1,5 @@
-from httpx import AsyncClient
-from datetime import datetime, timedelta
+from httpx import AsyncClient, Request, Response
+from datetime import datetime, timedelta, timezone
 from app.auth import models as auth_models
 from app.core import security
 from app.friends import models as friend_models
@@ -325,3 +325,240 @@ async def test_unrelated_user_cannot_delete_reminder(
     )
     assert resp_completed.status_code == 403
     assert await session.get(reminder_models.Reminder, completed_reminder.id) is not None
+
+
+async def test_reremind_active_reminder_success_and_push_payload(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+    monkeypatch,
+):
+    recipient = auth_models.User(
+        email="rec_nudge@example.com",
+        username="rec_nudge",
+        full_name="Rec Nudge",
+        expo_push_token="ExponentPushToken[test-nudge-token]",
+    )
+    session.add(recipient)
+    await session.commit()
+    await session.refresh(recipient)
+
+    reminder = reminder_models.Reminder(
+        title="Take medicine",
+        description="With water",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=2),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Created,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    captured_calls = []
+
+    class DummyAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            captured_calls.append({"url": url, "json": json})
+            return Response(
+                200,
+                json={"data": {"status": "ok"}},
+                request=Request("POST", url),
+            )
+
+    monkeypatch.setattr("app.reminders.router.httpx.AsyncClient", DummyAsyncClient)
+
+    response = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["id"] == reminder.id
+    assert data["last_reminded_at"] is not None
+
+    await session.refresh(reminder)
+    assert reminder.last_reminded_at is not None
+
+    assert len(captured_calls) == 1
+    payload = captured_calls[0]["json"]
+    assert payload["to"] == "ExponentPushToken[test-nudge-token]"
+    assert payload["priority"] == "high"
+    assert payload["data"]["type"] == "reminder_nudged"
+    assert payload["data"]["reminderId"] == reminder.id
+    assert payload["data"]["creatorUsername"] == test_user.username
+
+
+async def test_reremind_cooldown_429_then_succeeds_after_elapsed(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+    monkeypatch,
+):
+    recipient = auth_models.User(
+        email="rec_cooldown@example.com",
+        username="rec_cooldown",
+        full_name="Rec Cooldown",
+        expo_push_token="ExponentPushToken[cooldown-token]",
+    )
+    session.add(recipient)
+    await session.commit()
+    await session.refresh(recipient)
+
+    reminder = reminder_models.Reminder(
+        title="Call mom",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=3),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Created,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    captured_calls = []
+
+    class DummyAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            captured_calls.append(json)
+            return Response(
+                200,
+                json={"data": {"status": "ok"}},
+                request=Request("POST", url),
+            )
+
+    monkeypatch.setattr("app.reminders.router.httpx.AsyncClient", DummyAsyncClient)
+
+    first_resp = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=auth_headers,
+    )
+    assert first_resp.status_code == 200
+    assert len(captured_calls) == 1
+
+    # Immediate second attempt -> 429 with Retry-After
+    second_resp = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=auth_headers,
+    )
+    assert second_resp.status_code == 429
+    assert "retry-after" in second_resp.headers
+    assert int(second_resp.headers["retry-after"]) >= 1
+    assert len(captured_calls) == 1
+
+    # Simulate cooldown elapsed (6 minutes ago, also naive datetime handling)
+    six_minutes_ago = datetime.now(timezone.utc) - timedelta(minutes=6)
+    reminder.last_reminded_at = six_minutes_ago.replace(tzinfo=None)
+    session.add(reminder)
+    await session.commit()
+
+    third_resp = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=auth_headers,
+    )
+    assert third_resp.status_code == 200
+    assert third_resp.json()["last_reminded_at"] is not None
+    assert len(captured_calls) == 2
+
+
+async def test_reremind_completed_reminder_409(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+):
+    recipient = auth_models.User(
+        email="rec_done_nudge@example.com",
+        username="rec_done_nudge",
+        full_name="Rec Done Nudge",
+    )
+    session.add(recipient)
+    await session.commit()
+    await session.refresh(recipient)
+
+    reminder = reminder_models.Reminder(
+        title="Already Done",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=1),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Completed,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    response = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=auth_headers,
+    )
+    assert response.status_code == 409
+
+
+async def test_reremind_forbidden_for_recipient_and_outsider(
+    client: AsyncClient,
+    session: AsyncSession,
+    test_user: auth_models.User,
+):
+    recipient = auth_models.User(
+        email="rec_forbidden_nudge@example.com",
+        username="rec_forbidden_nudge",
+        full_name="Rec Forbidden Nudge",
+    )
+    outsider = auth_models.User(
+        email="outsider_nudge@example.com",
+        username="outsider_nudge",
+        full_name="Outsider Nudge",
+    )
+    session.add(recipient)
+    session.add(outsider)
+    await session.commit()
+    await session.refresh(recipient)
+    await session.refresh(outsider)
+
+    reminder = reminder_models.Reminder(
+        title="Protected Nudge",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=1),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Created,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    rec_resp = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=_auth_headers_for(recipient),
+    )
+    assert rec_resp.status_code == 403
+
+    outsider_resp = await client.post(
+        f"/reminders/{reminder.id}/remind",
+        headers=_auth_headers_for(outsider),
+    )
+    assert outsider_resp.status_code == 403
+
+
+async def test_reremind_nonexistent_reminder_404(
+    client: AsyncClient,
+    auth_headers: dict,
+):
+    response = await client.post(
+        "/reminders/999999/remind",
+        headers=auth_headers,
+    )
+    assert response.status_code == 404

@@ -1,4 +1,5 @@
 from sqlmodel import SQLModel
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
@@ -10,6 +11,10 @@ async def init_db():
     async with engine.begin() as conn:
         # await conn.run_sync(SQLModel.metadata.drop_all)
         await conn.run_sync(SQLModel.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            await conn.execute(
+                text("ALTER TABLE reminder ADD COLUMN IF NOT EXISTS last_reminded_at TIMESTAMPTZ")
+            )
 
 async def get_session() -> AsyncSession:
     async_session = sessionmaker(

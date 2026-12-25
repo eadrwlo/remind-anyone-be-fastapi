@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import math
 from typing import Annotated, Any, List, Optional
 import httpx
 import logging
@@ -15,6 +16,7 @@ from app.reminders import models
 router = APIRouter(prefix="/reminders", tags=["reminders"])
 
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
+REMIND_COOLDOWN_SECONDS = 300
 
 
 def _format_due_date_utc(due_date: datetime) -> str:
@@ -104,6 +106,7 @@ def _build_reminder_read(
         creator_id=reminder.creator_id,
         recipient_id=reminder.recipient_id,
         created_at=reminder.created_at,
+        last_reminded_at=reminder.last_reminded_at,
         creator=_to_user_summary(users_by_id.get(reminder.creator_id)),
         recipient=_to_user_summary(users_by_id.get(reminder.recipient_id)),
     )
@@ -245,6 +248,68 @@ async def update_reminder(
     )
 
     return (await _enrich_reminders([reminder], session))[0]
+
+
+@router.post("/{reminder_id}/remind", response_model=models.ReminderRead)
+async def remind_again(
+    reminder_id: int,
+    current_user: Annotated[auth_models.User, Depends(auth_deps.get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    query = select(models.Reminder).where(models.Reminder.id == reminder_id)
+    result = await session.execute(query)
+    reminder = result.scalars().first()
+
+    if not reminder:
+        raise HTTPException(status_code=404, detail="Reminder not found")
+
+    if reminder.creator_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only creator can re-remind")
+
+    if reminder.status == models.ReminderStatus.Completed:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot re-remind a completed reminder",
+        )
+
+    now = datetime.now(timezone.utc)
+    if reminder.last_reminded_at is not None:
+        last_reminded_at = (
+            reminder.last_reminded_at
+            if reminder.last_reminded_at.tzinfo is not None
+            else reminder.last_reminded_at.replace(tzinfo=timezone.utc)
+        )
+        elapsed_seconds = (now - last_reminded_at).total_seconds()
+        if elapsed_seconds < REMIND_COOLDOWN_SECONDS:
+            remaining_seconds = max(
+                1, math.ceil(REMIND_COOLDOWN_SECONDS - elapsed_seconds)
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Reminder was already sent recently",
+                headers={"Retry-After": str(remaining_seconds)},
+            )
+
+    reminder.last_reminded_at = now
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    recipient_result = await session.execute(
+        select(auth_models.User).where(auth_models.User.id == reminder.recipient_id)
+    )
+    recipient = recipient_result.scalars().first()
+    await _send_expo_data_push(
+        recipient,
+        _build_reminder_push_data(
+            "reminder_nudged",
+            reminder,
+            creator_username=current_user.username,
+        ),
+    )
+
+    return (await _enrich_reminders([reminder], session))[0]
+
 
 @router.delete("/{reminder_id}")
 async def delete_reminder(

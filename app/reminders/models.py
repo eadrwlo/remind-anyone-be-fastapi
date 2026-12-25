@@ -28,6 +28,10 @@ class Reminder(ReminderBase, table=True):
         default_factory=lambda: datetime.now(timezone.utc),
         sa_column=Column(DateTime(timezone=True))
     )
+    last_reminded_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
 
 class ReminderCreate(SQLModel):
     title: str
@@ -54,5 +58,6 @@ class ReminderRead(ReminderBase):
     creator_id: int
     recipient_id: int
     created_at: datetime
+    last_reminded_at: Optional[datetime] = None
     creator: Optional[ReminderUserSummary] = None
     recipient: Optional[ReminderUserSummary] = None
