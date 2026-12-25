@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "changethis"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30
-    FREE_MAX_PENDING_OUTGOING_INVITATIONS: int = 100
+    FREE_MAX_ACTIVE_REMINDERS: int = 100
 
     class Config:
         env_file = ".env"

@@ -7,7 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import select, or_, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_session
+from app.core.quotas import QuotaService, ReminderLimitsRead, get_reminder_limits
 from app.auth import models as auth_models
 from app.auth import dependencies as auth_deps
 from app.friends import models as friend_models
@@ -150,7 +152,22 @@ async def create_reminder(
     result = await session.execute(friend_query)
     if not result.scalars().first():
          raise HTTPException(status_code=400, detail="You can only send reminders to friends")
-         
+
+    used = await QuotaService.count_active_reminders(session, current_user.id)
+    limit = settings.FREE_MAX_ACTIVE_REMINDERS
+    if used >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": f"You have reached the limit of {limit} active reminders.",
+                "code": "ACTIVE_REMINDER_LIMIT_REACHED",
+                "resource": "active_reminders",
+                "used": used,
+                "limit": limit,
+                "upgrade_available": False,
+            },
+        )
+
     reminder = models.Reminder(
         **reminder_data.dict(),
         creator_id=current_user.id,
@@ -198,6 +215,15 @@ async def list_reminders(
     result = await session.execute(query)
     reminders = list(result.scalars().all())
     return await _enrich_reminders(reminders, session)
+
+
+@router.get("/limits", response_model=ReminderLimitsRead)
+async def get_limits(
+    current_user: Annotated[auth_models.User, Depends(auth_deps.get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    return await get_reminder_limits(session, current_user)
+
 
 @router.put("/{reminder_id}", response_model=models.ReminderRead)
 async def update_reminder(

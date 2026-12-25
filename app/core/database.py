@@ -43,6 +43,18 @@ async def init_db():
                 "ON friendship (friend_id, status, created_at DESC)"
             )
         )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_reminder_creator_status_due "
+                "ON reminder (creator_id, status, due_date)"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_reminder_recipient_status_due "
+                "ON reminder (recipient_id, status, due_date)"
+            )
+        )
 
 async def get_session() -> AsyncSession:
     async_session = sessionmaker(

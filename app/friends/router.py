@@ -3,9 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.database import get_session
-from app.core.quotas import FriendshipLimitsRead, QuotaService, get_friendship_limits
 from app.auth import models as auth_models
 from app.auth import dependencies as auth_deps
 from app.friends import models
@@ -93,21 +91,6 @@ async def _create_or_accept_invitation(
         await session.refresh(reverse_pending)
         return _to_invitation_read(target_user, reverse_pending)
 
-    used = await QuotaService.count_pending_outgoing(session, current_user.id)
-    limit = settings.FREE_MAX_PENDING_OUTGOING_INVITATIONS
-    if used >= limit:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "message": f"You have reached the limit of {limit} pending invitations.",
-                "code": "PENDING_INVITATION_LIMIT_REACHED",
-                "resource": "pending_outgoing",
-                "used": used,
-                "limit": limit,
-                "upgrade_available": False,
-            },
-        )
-
     removed_rows = [
         r for r in pair_rows if r.status == models.FriendshipStatus.Removed
     ]
@@ -191,18 +174,9 @@ async def list_invitations(
         for row in outgoing_rows
         if row.friend_id in users_by_id
     ]
-    limits = await get_friendship_limits(session, current_user)
     return models.FriendInvitationsResponse(
-        incoming=incoming, outgoing=outgoing, limits=limits
+        incoming=incoming, outgoing=outgoing
     )
-
-
-@router.get("/limits", response_model=FriendshipLimitsRead)
-async def get_limits(
-    current_user: Annotated[auth_models.User, Depends(auth_deps.get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_session)],
-):
-    return await get_friendship_limits(session, current_user)
 
 
 @router.post("/invitations/{sender_id}/accept", response_model=models.FriendInvitationRead)

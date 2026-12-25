@@ -273,7 +273,6 @@ async def test_cancel_outgoing_invitation_deletes_row(
     inv_data = inv_resp.json()
     assert inv_data["incoming"] == []
     assert inv_data["outgoing"] == []
-    assert inv_data["limits"]["pending_outgoing_used"] == 0
 
 
 async def test_mutual_invite_auto_accepts(
