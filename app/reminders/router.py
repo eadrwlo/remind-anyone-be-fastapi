@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import math
-from typing import Annotated, Any, List, Optional
+from typing import Annotated, Any, List, Literal, Optional
 import httpx
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -107,6 +107,8 @@ def _build_reminder_read(
         recipient_id=reminder.recipient_id,
         created_at=reminder.created_at,
         last_reminded_at=reminder.last_reminded_at,
+        has_attachment_photo=bool(reminder.attachment_photo),
+        has_completion_photo=bool(reminder.completion_photo),
         creator=_to_user_summary(users_by_id.get(reminder.creator_id)),
         recipient=_to_user_summary(users_by_id.get(reminder.recipient_id)),
     )
@@ -210,26 +212,33 @@ async def update_reminder(
         raise HTTPException(status_code=403, detail="Not authorized to update this reminder")
         
     update_data = reminder_update.dict(exclude_unset=True)
-    
-    # Logic: Creator can update all except status (maybe status too? Requirement says "except status").
-    # Requirement:
-    # Creator: Can update all fields *except* the status.
-    # Recipient: Can *only* update the status.
-    
-    # Logic:
-    # - Status update allowed ONLY if recipient
-    # - Other updates allowed ONLY if creator
-    
-    if "status" in update_data and update_data["status"] != reminder.status:
-        # Check if user is allowed to update status (must be recipient)
-        if not is_recipient:
-             raise HTTPException(status_code=403, detail="Only recipient can update status")
 
-    non_status_fields = [k for k in update_data.keys() if k != "status"]
-    if non_status_fields:
-        # Check if user is allowed to update non-status fields (must be creator)
+    # Logic:
+    # - Status and completion_photo updates allowed ONLY if recipient
+    # - Other updates allowed ONLY if creator
+    if "status" in update_data and update_data["status"] != reminder.status:
+        if not is_recipient:
+            raise HTTPException(status_code=403, detail="Only recipient can update status")
+
+    if "completion_photo" in update_data:
+        if not is_recipient:
+            raise HTTPException(
+                status_code=403,
+                detail="Only recipient can attach completion proof photo",
+            )
+        effective_status = update_data.get("status", reminder.status)
+        if effective_status != models.ReminderStatus.Completed:
+            raise HTTPException(
+                status_code=400,
+                detail="Completion proof photo requires Completed status",
+            )
+
+    non_recipient_fields = [
+        k for k in update_data.keys() if k not in {"status", "completion_photo"}
+    ]
+    if non_recipient_fields:
         if not is_creator:
-             raise HTTPException(status_code=403, detail="Only creator can update reminder details")
+            raise HTTPException(status_code=403, detail="Only creator can update reminder details")
     
     for key, value in update_data.items():
         setattr(reminder, key, value)
@@ -248,6 +257,34 @@ async def update_reminder(
     )
 
     return (await _enrich_reminders([reminder], session))[0]
+
+
+@router.get("/{reminder_id}/photo/{kind}", response_model=models.ReminderPhotoRead)
+async def get_reminder_photo(
+    reminder_id: int,
+    kind: Literal["attachment", "completion"],
+    current_user: Annotated[auth_models.User, Depends(auth_deps.get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    query = select(models.Reminder).where(models.Reminder.id == reminder_id)
+    result = await session.execute(query)
+    reminder = result.scalars().first()
+
+    if not reminder:
+        raise HTTPException(status_code=404, detail="Reminder not found")
+
+    if current_user.id not in (reminder.creator_id, reminder.recipient_id):
+        raise HTTPException(status_code=403, detail="Not authorized to view this photo")
+
+    photo = (
+        reminder.attachment_photo
+        if kind == "attachment"
+        else reminder.completion_photo
+    )
+    if photo is None:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    return models.ReminderPhotoRead(photo=photo)
 
 
 @router.post("/{reminder_id}/remind", response_model=models.ReminderRead)

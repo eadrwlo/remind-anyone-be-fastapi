@@ -15,6 +15,12 @@ async def init_db():
             await conn.execute(
                 text("ALTER TABLE reminder ADD COLUMN IF NOT EXISTS last_reminded_at TIMESTAMPTZ")
             )
+            await conn.execute(
+                text("ALTER TABLE reminder ADD COLUMN IF NOT EXISTS attachment_photo TEXT")
+            )
+            await conn.execute(
+                text("ALTER TABLE reminder ADD COLUMN IF NOT EXISTS completion_photo TEXT")
+            )
 
 async def get_session() -> AsyncSession:
     async_session = sessionmaker(

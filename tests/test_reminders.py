@@ -1,3 +1,5 @@
+import base64
+import pytest
 from httpx import AsyncClient, Request, Response
 from datetime import datetime, timedelta, timezone
 from app.auth import models as auth_models
@@ -562,3 +564,330 @@ async def test_reremind_nonexistent_reminder_404(
         headers=auth_headers,
     )
     assert response.status_code == 404
+
+
+SAMPLE_JPEG_DATA_URI = (
+    "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0test-jpeg").decode("ascii")
+)
+SAMPLE_PNG_DATA_URI = (
+    "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\ntest-png").decode("ascii")
+)
+
+
+async def test_create_reminder_with_attachment_photo_and_lazy_fetch(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+    monkeypatch,
+):
+    recipient = auth_models.User(
+        email="photo_rec@example.com",
+        username="photo_rec",
+        full_name="Photo Recipient",
+        expo_push_token="ExponentPushToken[photo-rec-token]",
+    )
+    outsider = auth_models.User(
+        email="photo_outsider@example.com",
+        username="photo_outsider",
+        full_name="Photo Outsider",
+    )
+    session.add(recipient)
+    session.add(outsider)
+    await session.commit()
+    await session.refresh(recipient)
+    await session.refresh(outsider)
+
+    session.add(friend_models.Friendship(user_id=test_user.id, friend_id=recipient.id))
+    session.add(friend_models.Friendship(user_id=recipient.id, friend_id=test_user.id))
+    await session.commit()
+
+    captured_pushes = []
+
+    class DummyAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            captured_pushes.append(json)
+            return Response(200, json={"data": {"status": "ok"}}, request=Request("POST", url))
+
+    monkeypatch.setattr("app.reminders.router.httpx.AsyncClient", DummyAsyncClient)
+
+    create_resp = await client.post(
+        "/reminders/",
+        json={
+            "title": "Grocery list",
+            "due_date": (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
+            "recipient_id": recipient.id,
+            "attachment_photo": SAMPLE_JPEG_DATA_URI,
+        },
+        headers=auth_headers,
+    )
+    assert create_resp.status_code == 200
+    created = create_resp.json()
+    assert created["has_attachment_photo"] is True
+    assert created["has_completion_photo"] is False
+    assert "attachment_photo" not in created
+    assert "completion_photo" not in created
+
+    # Push notification must never contain raw photo strings
+    assert len(captured_pushes) == 1
+    assert "attachment_photo" not in captured_pushes[0]["data"]
+    assert "completion_photo" not in captured_pushes[0]["data"]
+    assert SAMPLE_JPEG_DATA_URI not in str(captured_pushes[0])
+
+    # GET /reminders/ does not leak raw base64
+    list_resp = await client.get("/reminders/", headers=auth_headers)
+    assert list_resp.status_code == 200
+    matched = [r for r in list_resp.json() if r["id"] == created["id"]]
+    assert len(matched) == 1
+    assert matched[0]["has_attachment_photo"] is True
+    assert matched[0]["has_completion_photo"] is False
+    assert "attachment_photo" not in matched[0]
+    assert "completion_photo" not in matched[0]
+
+    # Creator can fetch attachment photo
+    creator_photo_resp = await client.get(
+        f"/reminders/{created['id']}/photo/attachment",
+        headers=auth_headers,
+    )
+    assert creator_photo_resp.status_code == 200
+    assert creator_photo_resp.json() == {"photo": SAMPLE_JPEG_DATA_URI}
+
+    # Recipient can fetch attachment photo
+    recipient_headers = _auth_headers_for(recipient)
+    rec_photo_resp = await client.get(
+        f"/reminders/{created['id']}/photo/attachment",
+        headers=recipient_headers,
+    )
+    assert rec_photo_resp.status_code == 200
+    assert rec_photo_resp.json() == {"photo": SAMPLE_JPEG_DATA_URI}
+
+    # Third user gets 403
+    outsider_photo_resp = await client.get(
+        f"/reminders/{created['id']}/photo/attachment",
+        headers=_auth_headers_for(outsider),
+    )
+    assert outsider_photo_resp.status_code == 403
+
+    # Missing completion photo returns 404
+    missing_comp_resp = await client.get(
+        f"/reminders/{created['id']}/photo/completion",
+        headers=auth_headers,
+    )
+    assert missing_comp_resp.status_code == 404
+
+    # Nonexistent reminder returns 404
+    missing_rem_resp = await client.get(
+        "/reminders/999999/photo/attachment",
+        headers=auth_headers,
+    )
+    assert missing_rem_resp.status_code == 404
+
+
+async def test_recipient_completes_reminder_with_completion_photo(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+):
+    recipient = auth_models.User(
+        email="proof_rec@example.com",
+        username="proof_rec",
+        full_name="Proof Recipient",
+    )
+    outsider = auth_models.User(
+        email="proof_outsider@example.com",
+        username="proof_outsider",
+        full_name="Proof Outsider",
+    )
+    session.add(recipient)
+    session.add(outsider)
+    await session.commit()
+    await session.refresh(recipient)
+    await session.refresh(outsider)
+
+    reminder = reminder_models.Reminder(
+        title="Mow the lawn",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=2),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Created,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    recipient_headers = _auth_headers_for(recipient)
+    update_resp = await client.put(
+        f"/reminders/{reminder.id}",
+        json={
+            "status": "Completed",
+            "completion_photo": SAMPLE_PNG_DATA_URI,
+        },
+        headers=recipient_headers,
+    )
+    assert update_resp.status_code == 200
+    updated = update_resp.json()
+    assert updated["status"] == "Completed"
+    assert updated["has_attachment_photo"] is False
+    assert updated["has_completion_photo"] is True
+    assert "completion_photo" not in updated
+
+    # Both creator and recipient can fetch completion photo; outsider gets 403
+    creator_resp = await client.get(
+        f"/reminders/{reminder.id}/photo/completion",
+        headers=auth_headers,
+    )
+    assert creator_resp.status_code == 200
+    assert creator_resp.json() == {"photo": SAMPLE_PNG_DATA_URI}
+
+    rec_resp = await client.get(
+        f"/reminders/{reminder.id}/photo/completion",
+        headers=recipient_headers,
+    )
+    assert rec_resp.status_code == 200
+    assert rec_resp.json() == {"photo": SAMPLE_PNG_DATA_URI}
+
+    outsider_resp = await client.get(
+        f"/reminders/{reminder.id}/photo/completion",
+        headers=_auth_headers_for(outsider),
+    )
+    assert outsider_resp.status_code == 403
+
+
+async def test_creator_cannot_set_completion_photo_403(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+):
+    recipient = auth_models.User(
+        email="creator_comp_rec@example.com",
+        username="creator_comp_rec",
+        full_name="Creator Comp Rec",
+    )
+    session.add(recipient)
+    await session.commit()
+    await session.refresh(recipient)
+
+    reminder = reminder_models.Reminder(
+        title="Already Completed",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=1),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Completed,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    resp = await client.put(
+        f"/reminders/{reminder.id}",
+        json={"completion_photo": SAMPLE_JPEG_DATA_URI},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 403
+
+
+async def test_recipient_completion_photo_requires_completed_status_400(
+    client: AsyncClient,
+    session: AsyncSession,
+    test_user: auth_models.User,
+):
+    recipient = auth_models.User(
+        email="bad_status_rec@example.com",
+        username="bad_status_rec",
+        full_name="Bad Status Rec",
+    )
+    session.add(recipient)
+    await session.commit()
+    await session.refresh(recipient)
+
+    reminder = reminder_models.Reminder(
+        title="Still Pending",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=1),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Created,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    resp = await client.put(
+        f"/reminders/{reminder.id}",
+        json={"completion_photo": SAMPLE_JPEG_DATA_URI},
+        headers=_auth_headers_for(recipient),
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "invalid_photo",
+    [
+        "data:image/jpeg;base64," + ("A" * 512_000),
+        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        "https://example.com/photo.jpg",
+        "not-a-data-uri",
+        "data:image/jpeg;base64,abc",
+        "data:image/jpeg;base64,",
+        "",
+    ],
+)
+async def test_invalid_or_oversize_reminder_photo_rejected_422(
+    client: AsyncClient,
+    auth_headers: dict,
+    session: AsyncSession,
+    test_user: auth_models.User,
+    invalid_photo: str,
+):
+    recipient = auth_models.User(
+        email=f"invalid_photo_{abs(hash(invalid_photo)) % 100000}@example.com",
+        username=f"invalid_photo_{abs(hash(invalid_photo)) % 100000}",
+        full_name="Invalid Photo",
+    )
+    session.add(recipient)
+    await session.commit()
+    await session.refresh(recipient)
+
+    session.add(friend_models.Friendship(user_id=test_user.id, friend_id=recipient.id))
+    session.add(friend_models.Friendship(user_id=recipient.id, friend_id=test_user.id))
+    await session.commit()
+
+    create_resp = await client.post(
+        "/reminders/",
+        json={
+            "title": "Bad attachment",
+            "due_date": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            "recipient_id": recipient.id,
+            "attachment_photo": invalid_photo,
+        },
+        headers=auth_headers,
+    )
+    assert create_resp.status_code == 422
+
+    reminder = reminder_models.Reminder(
+        title="Bad proof target",
+        due_date=datetime.now(timezone.utc) + timedelta(hours=1),
+        creator_id=test_user.id,
+        recipient_id=recipient.id,
+        status=reminder_models.ReminderStatus.Created,
+    )
+    session.add(reminder)
+    await session.commit()
+    await session.refresh(reminder)
+
+    update_resp = await client.put(
+        f"/reminders/{reminder.id}",
+        json={
+            "status": "Completed",
+            "completion_photo": invalid_photo,
+        },
+        headers=_auth_headers_for(recipient),
+    )
+    assert update_resp.status_code == 422
